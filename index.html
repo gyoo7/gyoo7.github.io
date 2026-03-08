@@ -1,0 +1,895 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>辨理知机 罗盘定象 - 13层交互式罗盘</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background-color: #f5f5f5;
+            margin: 0;
+        }
+        .compass-container {
+            width: 900px;
+            height: 900px;
+            border: 2px solid #ccc;
+            border-radius: 4px;
+            background: white;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            overflow: hidden;
+        }
+        #compass {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+        }
+        #compass:active {
+            cursor: grabbing;
+        }
+        .loading {
+            text-align: center;
+            padding: 50px;
+            font-size: 18px;
+            color: #666;
+        }
+    </style>
+</head>
+<body>
+    <div class="compass-container">
+        <div id="loading" class="loading">正在加载图片...</div>
+        <canvas id="compass" style="display: none;"></canvas>
+    </div>
+
+    <script>
+        // ====================== 核心参数区 ======================
+        const FIXED_GAP = 0.25;
+        const layerParams = [
+            { ringId: 1,  outerRadius: 450, innerRadius: 418.25 },
+            { ringId: 2,  outerRadius: 418,  innerRadius: 386.25 },
+            { ringId: 3,  outerRadius: 386,  innerRadius: 354.25 },
+            { ringId: 4,  outerRadius: 354,  innerRadius: 322.25 },
+            { ringId: 5,  outerRadius: 322,  innerRadius: 290.25 },
+            { ringId: 6,  outerRadius: 290,  innerRadius: 260.25 },
+            { ringId: 7,  outerRadius: 260,  innerRadius: 224.25 },
+            { ringId: 8,  outerRadius: 224,  innerRadius: 194.25 },
+            { ringId: 9,  outerRadius: 194,  innerRadius: 162.25 },
+            { ringId: 10, outerRadius: 162,  innerRadius: 130.25 },
+            { ringId: 11, outerRadius: 130,  innerRadius: 98.25 },
+            { ringId: 12, outerRadius: 98,   innerRadius: 80.25 },
+            { ringId: 13, outerRadius: 80,   innerRadius: 0 }
+        ];
+
+        const DASH_STYLE = { color: '#cccccc', lineWidth: 1, dashArray: [4, 2] };
+        const POINTER_STYLE = { color: '#000', lineWidth: 1 }; // 指针加粗一点，更清晰
+        // ====================== 旋转滴答音效（苹果闹钟风格） ======================
+        let audioContext;
+        let lastPlayAngle = 0;
+        const SOUND_STEP = 5; // 每转5度响一声
+
+        function initAudio() {
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        // 清脆短促的滴答声
+        function playTickSound() {
+            if (!audioContext) initAudio();
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(800, audioContext.currentTime);
+            gainNode.gain.setValueAtTime(0, audioContext.currentTime);
+            gainNode.gain.linearRampToValueAtTime(0.15, audioContext.currentTime + 0.01);
+            gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + 0.08);
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.start();
+            oscillator.stop(audioContext.currentTime + 0.1);
+        }
+
+        // ====================== 基础初始化 ======================
+        const canvas = document.getElementById('compass');
+        const ctx = canvas.getContext('2d');
+        const loadingEl = document.getElementById('loading');
+        const CONTAINER_SIZE = 900;
+        const CENTER = 450;
+
+        const images = {};
+        let loadedSuccess = 0;
+
+        function getFileNameList(ringId) {
+            return [`ring${ringId}.png`,`Ring${ringId}.png`,`ring${ringId}.PNG`,`Ring${ringId}.PNG`];
+        }
+
+        function loadImage(ringId) {
+            return new Promise(resolve => {
+                const files = getFileNameList(ringId);
+                let i = 0;
+                function tryNext() {
+                    if (i >= files.length) { 
+                        images[ringId] = null; 
+                        resolve(); 
+                        return; 
+                    }
+                    const img = new Image();
+                    img.onload = () => { 
+                        images[ringId] = img; 
+                        loadedSuccess++; 
+                        resolve(); 
+                    };
+                    img.onerror = () => { 
+                        i++; 
+                        tryNext(); 
+                    };
+                    img.src = files[i] + '?v=' + new Date().getTime();
+                    img.crossOrigin = 'anonymous';
+                }
+                tryNext();
+            });
+        }
+
+        async function loadAllImages() {
+            for(let i=1;i<=13;i++){
+                loadingEl.textContent = `加载图片 ${i}/13`;
+                await loadImage(i);
+            }
+        }
+
+        // ====================== 层联动 ======================
+        function handleLayerLinkage() {
+            const sorted = [...layerParams].sort((a,b)=>b.outerRadius - a.outerRadius);
+            sorted.forEach((cur, idx)=>{
+                if(idx < sorted.length - 1){
+                    const nextLayer = sorted[idx + 1];
+                    nextLayer.outerRadius = cur.innerRadius - FIXED_GAP;
+                }
+            });
+        }
+
+        let layers = [];
+        function generateLayers() {
+            handleLayerLinkage();
+            // 【核心修复】排序改回正序：1→13（先画最外层，再画内层，不会盖住指针）
+            layers = layerParams.sort((a,b)=>a.ringId-b.ringId).map(p=>({
+                id: p.ringId,
+                type: p.ringId===13?'circle':'ring',
+                outerRadius: p.outerRadius,
+                innerRadius: p.innerRadius,
+                rotation:0,
+                image: images[p.ringId]
+            }));
+        }
+
+        // ====================== 绘制 ======================
+        function getColor(id){
+            const c=['#FF6B6B','#4ECDC4','#45B7D1','#96CEB4','#FFEAA7','#DDA0DD','#98D8C8','#F7DC6F','#BB8FCE','#85C1E9','#F8B500','#FF6F61','#6B5B95'];
+            return c[(id-1)%c.length];
+        }
+
+        function draw() {
+            ctx.clearRect(0,0,CONTAINER_SIZE,CONTAINER_SIZE);
+
+            // 第一步：正序绘制罗盘层（1→13：外→内，外层不会盖住内层）
+            layers.forEach(layer=>{
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+
+                ctx.beginPath();
+                if(layer.type==='circle') ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                else {
+                    ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                    ctx.arc(0,0,layer.innerRadius,0,Math.PI*2,true);
+                }
+                ctx.clip();
+
+                if(layer.image){
+                    const s = layer.outerRadius*2;
+                    ctx.drawImage(layer.image,-s/2,-s/2,s,s);
+                } else {
+                    ctx.fillStyle=getColor(layer.id);
+                    ctx.fill();
+                }
+                ctx.restore();
+
+                // 虚线边框
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+                ctx.strokeStyle=DASH_STYLE.color;
+                ctx.lineWidth=DASH_STYLE.lineWidth;
+                ctx.setLineDash(DASH_STYLE.dashArray);
+                ctx.beginPath(); ctx.arc(0,0,layer.outerRadius,0,Math.PI*2); ctx.stroke();
+                if(layer.type==='ring'){ ctx.beginPath(); ctx.arc(0,0,layer.innerRadius,0,Math.PI*2); ctx.stroke(); }
+                ctx.restore();
+            });
+
+            // 第二步：最后绘制指针 → 绝对在所有层最上方
+            ctx.save();
+            ctx.strokeStyle=POINTER_STYLE.color;
+            ctx.lineWidth=POINTER_STYLE.lineWidth;
+            const maxR = layers[0].outerRadius; // 最外层半径，指针拉满
+            ctx.beginPath();
+            ctx.moveTo(CENTER,CENTER);
+            ctx.lineTo(CENTER,CENTER-maxR);
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // ====================== 拖拽交互 + 音效 ======================
+        let isDrag=false, curLayer=null, startAng=0, startRot=0;
+
+        function getAng(x,y){ return Math.atan2(y-CENTER,x-CENTER); }
+        function getDis(x,y){ return Math.hypot(x-CENTER,y-CENTER); }
+
+        function getHitLayer(x,y){
+            const d=getDis(x,y);
+            for(let i=layers.length-1;i>=0;i--){
+                const l=layers[i];
+                if(l.type==='circle'?d<=l.outerRadius : d>=l.innerRadius&&d<=l.outerRadius) return l;
+            }
+            return null;
+        }
+
+        function getPos(e){
+            const r=canvas.getBoundingClientRect();
+            const sx=canvas.width/r.width, sy=canvas.height/r.height;
+            const x=e.touches?e.touches[0].clientX:e.clientX;
+            const y=e.touches?e.touches[0].clientY:e.clientY;
+            return {x:(x-r.left)*sx, y:(y-r.top)*sy};
+        }
+
+        function down(e){
+            e.preventDefault();
+            if (!audioContext) initAudio();
+            const p=getPos(e);
+            curLayer=getHitLayer(p.x,p.y);
+            if(curLayer){
+                isDrag=true;
+                startAng=getAng(p.x,p.y);
+                startRot=curLayer.rotation;
+                lastPlayAngle=startRot;
+            }
+        }
+
+        function move(e){
+            if(!isDrag||!curLayer) return;
+            e.preventDefault();
+            const p=getPos(e);
+            const nowAng=getAng(p.x,p.y);
+            curLayer.rotation=startRot+(nowAng-startAng);
+            draw();
+
+            const diff=Math.abs(curLayer.rotation-lastPlayAngle);
+            if(diff >= SOUND_STEP * Math.PI/180){
+                playTickSound();
+                lastPlayAngle=curLayer.rotation;
+            }
+        }
+
+        function up(){ isDrag=false; curLayer=null; }
+
+        canvas.addEventListener('mousedown',down);
+        canvas.addEventListener('mousemove',move);
+        canvas.addEventListener('mouseup',up);
+        canvas.addEventListener('mouseleave',up);
+        canvas.addEventListener('touchstart',down,{passive:false});
+        canvas.addEventListener('touchmove',move,{passive:false});
+        canvas.addEventListener('touchend',up);
+
+        // ====================== 启动 ======================
+        async function init(){
+            await loadAllImages();
+            loadingEl.style.display='none';
+            canvas.style.display='block';
+            canvas.width=CONTAINER_SIZE; canvas.height=CONTAINER_SIZE;
+            generateLayers(); draw();
+        }
+        window.addEventListener('load', init);
+    </script>
+</body>
+</html><!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>辨理知机 罗盘定象 - 13层交互式罗盘</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background-color: #f5f5f5;
+            margin: 0;
+        }
+        .compass-container {
+            width: 900px;
+            height: 900px;
+            border: 2px solid #ccc;
+            border-radius: 4px;
+            background: white;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            overflow: hidden;
+        }
+        #compass {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+        }
+        #compass:active {
+            cursor: grabbing;
+        }
+        .loading {
+            text-align: center;
+            padding: 50px;
+            font-size: 18px;
+            color: #666;
+        }
+    </style>
+</head>
+<body>
+    <div class="compass-container">
+        <div id="loading" class="loading">正在加载图片...</div>
+        <canvas id="compass" style="display: none;"></canvas>
+    </div>
+
+    <script>
+        // ====================== 核心参数区 ======================
+        const FIXED_GAP = 0.25;
+        const layerParams = [
+            { ringId: 1,  outerRadius: 450, innerRadius: 418.25 },
+            { ringId: 2,  outerRadius: 418,  innerRadius: 386.25 },
+            { ringId: 3,  outerRadius: 386,  innerRadius: 354.25 },
+            { ringId: 4,  outerRadius: 354,  innerRadius: 322.25 },
+            { ringId: 5,  outerRadius: 322,  innerRadius: 290.25 },
+            { ringId: 6,  outerRadius: 290,  innerRadius: 260.25 },
+            { ringId: 7,  outerRadius: 260,  innerRadius: 224.25 },
+            { ringId: 8,  outerRadius: 224,  innerRadius: 194.25 },
+            { ringId: 9,  outerRadius: 194,  innerRadius: 162.25 },
+            { ringId: 10, outerRadius: 162,  innerRadius: 130.25 },
+            { ringId: 11, outerRadius: 130,  innerRadius: 98.25 },
+            { ringId: 12, outerRadius: 98,   innerRadius: 80.25 },
+            { ringId: 13, outerRadius: 80,   innerRadius: 0 }
+        ];
+
+        const DASH_STYLE = { color: '#cccccc', lineWidth: 1, dashArray: [4, 2] };
+        const POINTER_STYLE = { color: '#000', lineWidth: 2 }; // 指针加粗一点，更清晰
+        // ====================== 旋转滴答音效（苹果闹钟风格） ======================
+        let audioContext;
+        let lastPlayAngle = 0;
+        const SOUND_STEP = 5; // 每转5度响一声
+
+        function initAudio() {
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        // 清脆短促的滴答声
+        function playTickSound() {
+            if (!audioContext) initAudio();
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(800, audioContext.currentTime);
+            gainNode.gain.setValueAtTime(0, audioContext.currentTime);
+            gainNode.gain.linearRampToValueAtTime(0.15, audioContext.currentTime + 0.01);
+            gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + 0.08);
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.start();
+            oscillator.stop(audioContext.currentTime + 0.1);
+        }
+
+        // ====================== 基础初始化 ======================
+        const canvas = document.getElementById('compass');
+        const ctx = canvas.getContext('2d');
+        const loadingEl = document.getElementById('loading');
+        const CONTAINER_SIZE = 900;
+        const CENTER = 450;
+
+        const images = {};
+        let loadedSuccess = 0;
+
+        function getFileNameList(ringId) {
+            return [`ring${ringId}.png`,`Ring${ringId}.png`,`ring${ringId}.PNG`,`Ring${ringId}.PNG`];
+        }
+
+        function loadImage(ringId) {
+            return new Promise(resolve => {
+                const files = getFileNameList(ringId);
+                let i = 0;
+                function tryNext() {
+                    if (i >= files.length) { 
+                        images[ringId] = null; 
+                        resolve(); 
+                        return; 
+                    }
+                    const img = new Image();
+                    img.onload = () => { 
+                        images[ringId] = img; 
+                        loadedSuccess++; 
+                        resolve(); 
+                    };
+                    img.onerror = () => { 
+                        i++; 
+                        tryNext(); 
+                    };
+                    img.src = files[i] + '?v=' + new Date().getTime();
+                    img.crossOrigin = 'anonymous';
+                }
+                tryNext();
+            });
+        }
+
+        async function loadAllImages() {
+            for(let i=1;i<=13;i++){
+                loadingEl.textContent = `加载图片 ${i}/13`;
+                await loadImage(i);
+            }
+        }
+
+        // ====================== 层联动 ======================
+        function handleLayerLinkage() {
+            const sorted = [...layerParams].sort((a,b)=>b.outerRadius - a.outerRadius);
+            sorted.forEach((cur, idx)=>{
+                if(idx < sorted.length - 1){
+                    const nextLayer = sorted[idx + 1];
+                    nextLayer.outerRadius = cur.innerRadius - FIXED_GAP;
+                }
+            });
+        }
+
+        let layers = [];
+        function generateLayers() {
+            handleLayerLinkage();
+            // 【核心修复】排序改回正序：1→13（先画最外层，再画内层，不会盖住指针）
+            layers = layerParams.sort((a,b)=>a.ringId-b.ringId).map(p=>({
+                id: p.ringId,
+                type: p.ringId===13?'circle':'ring',
+                outerRadius: p.outerRadius,
+                innerRadius: p.innerRadius,
+                rotation:0,
+                image: images[p.ringId]
+            }));
+        }
+
+        // ====================== 绘制 ======================
+        function getColor(id){
+            const c=['#FF6B6B','#4ECDC4','#45B7D1','#96CEB4','#FFEAA7','#DDA0DD','#98D8C8','#F7DC6F','#BB8FCE','#85C1E9','#F8B500','#FF6F61','#6B5B95'];
+            return c[(id-1)%c.length];
+        }
+
+        function draw() {
+            ctx.clearRect(0,0,CONTAINER_SIZE,CONTAINER_SIZE);
+
+            // 第一步：正序绘制罗盘层（1→13：外→内，外层不会盖住内层）
+            layers.forEach(layer=>{
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+
+                ctx.beginPath();
+                if(layer.type==='circle') ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                else {
+                    ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                    ctx.arc(0,0,layer.innerRadius,0,Math.PI*2,true);
+                }
+                ctx.clip();
+
+                if(layer.image){
+                    const s = layer.outerRadius*2;
+                    ctx.drawImage(layer.image,-s/2,-s/2,s,s);
+                } else {
+                    ctx.fillStyle=getColor(layer.id);
+                    ctx.fill();
+                }
+                ctx.restore();
+
+                // 虚线边框
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+                ctx.strokeStyle=DASH_STYLE.color;
+                ctx.lineWidth=DASH_STYLE.lineWidth;
+                ctx.setLineDash(DASH_STYLE.dashArray);
+                ctx.beginPath(); ctx.arc(0,0,layer.outerRadius,0,Math.PI*2); ctx.stroke();
+                if(layer.type==='ring'){ ctx.beginPath(); ctx.arc(0,0,layer.innerRadius,0,Math.PI*2); ctx.stroke(); }
+                ctx.restore();
+            });
+
+            // 第二步：最后绘制指针 → 绝对在所有层最上方
+            ctx.save();
+            ctx.strokeStyle=POINTER_STYLE.color;
+            ctx.lineWidth=POINTER_STYLE.lineWidth;
+            const maxR = layers[0].outerRadius; // 最外层半径，指针拉满
+            ctx.beginPath();
+            ctx.moveTo(CENTER,CENTER);
+            ctx.lineTo(CENTER,CENTER-maxR);
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // ====================== 拖拽交互 + 音效 ======================
+        let isDrag=false, curLayer=null, startAng=0, startRot=0;
+
+        function getAng(x,y){ return Math.atan2(y-CENTER,x-CENTER); }
+        function getDis(x,y){ return Math.hypot(x-CENTER,y-CENTER); }
+
+        function getHitLayer(x,y){
+            const d=getDis(x,y);
+            for(let i=layers.length-1;i>=0;i--){
+                const l=layers[i];
+                if(l.type==='circle'?d<=l.outerRadius : d>=l.innerRadius&&d<=l.outerRadius) return l;
+            }
+            return null;
+        }
+
+        function getPos(e){
+            const r=canvas.getBoundingClientRect();
+            const sx=canvas.width/r.width, sy=canvas.height/r.height;
+            const x=e.touches?e.touches[0].clientX:e.clientX;
+            const y=e.touches?e.touches[0].clientY:e.clientY;
+            return {x:(x-r.left)*sx, y:(y-r.top)*sy};
+        }
+
+        function down(e){
+            e.preventDefault();
+            if (!audioContext) initAudio();
+            const p=getPos(e);
+            curLayer=getHitLayer(p.x,p.y);
+            if(curLayer){
+                isDrag=true;
+                startAng=getAng(p.x,p.y);
+                startRot=curLayer.rotation;
+                lastPlayAngle=startRot;
+            }
+        }
+
+        function move(e){
+            if(!isDrag||!curLayer) return;
+            e.preventDefault();
+            const p=getPos(e);
+            const nowAng=getAng(p.x,p.y);
+            curLayer.rotation=startRot+(nowAng-startAng);
+            draw();
+
+            const diff=Math.abs(curLayer.rotation-lastPlayAngle);
+            if(diff >= SOUND_STEP * Math.PI/180){
+                playTickSound();
+                lastPlayAngle=curLayer.rotation;
+            }
+        }
+
+        function up(){ isDrag=false; curLayer=null; }
+
+        canvas.addEventListener('mousedown',down);
+        canvas.addEventListener('mousemove',move);
+        canvas.addEventListener('mouseup',up);
+        canvas.addEventListener('mouseleave',up);
+        canvas.addEventListener('touchstart',down,{passive:false});
+        canvas.addEventListener('touchmove',move,{passive:false});
+        canvas.addEventListener('touchend',up);
+
+        // ====================== 启动 ======================
+        async function init(){
+            await loadAllImages();
+            loadingEl.style.display='none';
+            canvas.style.display='block';
+            canvas.width=CONTAINER_SIZE; canvas.height=CONTAINER_SIZE;
+            generateLayers(); draw();
+        }
+        window.addEventListener('load', init);
+    </script>
+</body>
+</html><!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>辨理知机 罗盘定象 - 13层交互式罗盘</title>
+    <style>
+        body {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            font-family: Arial, sans-serif;
+            background-color: #f5f5f5;
+            margin: 0;
+        }
+        .compass-container {
+            width: 900px;
+            height: 900px;
+            border: 2px solid #ccc;
+            border-radius: 4px;
+            background: white;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.15);
+            overflow: hidden;
+        }
+        #compass {
+            width: 100%;
+            height: 100%;
+            display: block;
+            cursor: grab;
+        }
+        #compass:active {
+            cursor: grabbing;
+        }
+        .loading {
+            text-align: center;
+            padding: 50px;
+            font-size: 18px;
+            color: #666;
+        }
+    </style>
+</head>
+<body>
+    <div class="compass-container">
+        <div id="loading" class="loading">正在加载图片...</div>
+        <canvas id="compass" style="display: none;"></canvas>
+    </div>
+
+    <script>
+        // ====================== 核心参数区 ======================
+        const FIXED_GAP = 0.25;
+        const layerParams = [
+            { ringId: 1,  outerRadius: 450, innerRadius: 418.25 },
+            { ringId: 2,  outerRadius: 418,  innerRadius: 386.25 },
+            { ringId: 3,  outerRadius: 386,  innerRadius: 354.25 },
+            { ringId: 4,  outerRadius: 354,  innerRadius: 322.25 },
+            { ringId: 5,  outerRadius: 322,  innerRadius: 290.25 },
+            { ringId: 6,  outerRadius: 290,  innerRadius: 260.25 },
+            { ringId: 7,  outerRadius: 260,  innerRadius: 224.25 },
+            { ringId: 8,  outerRadius: 224,  innerRadius: 194.25 },
+            { ringId: 9,  outerRadius: 194,  innerRadius: 162.25 },
+            { ringId: 10, outerRadius: 162,  innerRadius: 130.25 },
+            { ringId: 11, outerRadius: 130,  innerRadius: 98.25 },
+            { ringId: 12, outerRadius: 98,   innerRadius: 80.25 },
+            { ringId: 13, outerRadius: 80,   innerRadius: 0 }
+        ];
+
+        const DASH_STYLE = { color: '#cccccc', lineWidth: 1, dashArray: [4, 2] };
+        const POINTER_STYLE = { color: '#000', lineWidth: 2 }; // 指针加粗一点，更清晰
+        // ====================== 旋转滴答音效（苹果闹钟风格） ======================
+        let audioContext;
+        let lastPlayAngle = 0;
+        const SOUND_STEP = 5; // 每转5度响一声
+
+        function initAudio() {
+            if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+
+        // 清脆短促的滴答声
+        function playTickSound() {
+            if (!audioContext) initAudio();
+            const oscillator = audioContext.createOscillator();
+            const gainNode = audioContext.createGain();
+
+            oscillator.type = 'sine';
+            oscillator.frequency.setValueAtTime(800, audioContext.currentTime);
+            gainNode.gain.setValueAtTime(0, audioContext.currentTime);
+            gainNode.gain.linearRampToValueAtTime(0.15, audioContext.currentTime + 0.01);
+            gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + 0.08);
+
+            oscillator.connect(gainNode);
+            gainNode.connect(audioContext.destination);
+
+            oscillator.start();
+            oscillator.stop(audioContext.currentTime + 0.1);
+        }
+
+        // ====================== 基础初始化 ======================
+        const canvas = document.getElementById('compass');
+        const ctx = canvas.getContext('2d');
+        const loadingEl = document.getElementById('loading');
+        const CONTAINER_SIZE = 900;
+        const CENTER = 450;
+
+        const images = {};
+        let loadedSuccess = 0;
+
+        function getFileNameList(ringId) {
+            return [`ring${ringId}.png`,`Ring${ringId}.png`,`ring${ringId}.PNG`,`Ring${ringId}.PNG`];
+        }
+
+        function loadImage(ringId) {
+            return new Promise(resolve => {
+                const files = getFileNameList(ringId);
+                let i = 0;
+                function tryNext() {
+                    if (i >= files.length) { 
+                        images[ringId] = null; 
+                        resolve(); 
+                        return; 
+                    }
+                    const img = new Image();
+                    img.onload = () => { 
+                        images[ringId] = img; 
+                        loadedSuccess++; 
+                        resolve(); 
+                    };
+                    img.onerror = () => { 
+                        i++; 
+                        tryNext(); 
+                    };
+                    img.src = files[i] + '?v=' + new Date().getTime();
+                    img.crossOrigin = 'anonymous';
+                }
+                tryNext();
+            });
+        }
+
+        async function loadAllImages() {
+            for(let i=1;i<=13;i++){
+                loadingEl.textContent = `加载图片 ${i}/13`;
+                await loadImage(i);
+            }
+        }
+
+        // ====================== 层联动 ======================
+        function handleLayerLinkage() {
+            const sorted = [...layerParams].sort((a,b)=>b.outerRadius - a.outerRadius);
+            sorted.forEach((cur, idx)=>{
+                if(idx < sorted.length - 1){
+                    const nextLayer = sorted[idx + 1];
+                    nextLayer.outerRadius = cur.innerRadius - FIXED_GAP;
+                }
+            });
+        }
+
+        let layers = [];
+        function generateLayers() {
+            handleLayerLinkage();
+            // 【核心修复】排序改回正序：1→13（先画最外层，再画内层，不会盖住指针）
+            layers = layerParams.sort((a,b)=>a.ringId-b.ringId).map(p=>({
+                id: p.ringId,
+                type: p.ringId===13?'circle':'ring',
+                outerRadius: p.outerRadius,
+                innerRadius: p.innerRadius,
+                rotation:0,
+                image: images[p.ringId]
+            }));
+        }
+
+        // ====================== 绘制 ======================
+        function getColor(id){
+            const c=['#FF6B6B','#4ECDC4','#45B7D1','#96CEB4','#FFEAA7','#DDA0DD','#98D8C8','#F7DC6F','#BB8FCE','#85C1E9','#F8B500','#FF6F61','#6B5B95'];
+            return c[(id-1)%c.length];
+        }
+
+        function draw() {
+            ctx.clearRect(0,0,CONTAINER_SIZE,CONTAINER_SIZE);
+
+            // 第一步：正序绘制罗盘层（1→13：外→内，外层不会盖住内层）
+            layers.forEach(layer=>{
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+
+                ctx.beginPath();
+                if(layer.type==='circle') ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                else {
+                    ctx.arc(0,0,layer.outerRadius,0,Math.PI*2);
+                    ctx.arc(0,0,layer.innerRadius,0,Math.PI*2,true);
+                }
+                ctx.clip();
+
+                if(layer.image){
+                    const s = layer.outerRadius*2;
+                    ctx.drawImage(layer.image,-s/2,-s/2,s,s);
+                } else {
+                    ctx.fillStyle=getColor(layer.id);
+                    ctx.fill();
+                }
+                ctx.restore();
+
+                // 虚线边框
+                ctx.save();
+                ctx.translate(CENTER,CENTER);
+                ctx.rotate(layer.rotation);
+                ctx.strokeStyle=DASH_STYLE.color;
+                ctx.lineWidth=DASH_STYLE.lineWidth;
+                ctx.setLineDash(DASH_STYLE.dashArray);
+                ctx.beginPath(); ctx.arc(0,0,layer.outerRadius,0,Math.PI*2); ctx.stroke();
+                if(layer.type==='ring'){ ctx.beginPath(); ctx.arc(0,0,layer.innerRadius,0,Math.PI*2); ctx.stroke(); }
+                ctx.restore();
+            });
+
+            // 第二步：最后绘制指针 → 绝对在所有层最上方
+            ctx.save();
+            ctx.strokeStyle=POINTER_STYLE.color;
+            ctx.lineWidth=POINTER_STYLE.lineWidth;
+            const maxR = layers[0].outerRadius; // 最外层半径，指针拉满
+            ctx.beginPath();
+            ctx.moveTo(CENTER,CENTER);
+            ctx.lineTo(CENTER,CENTER-maxR);
+            ctx.stroke();
+            ctx.restore();
+        }
+
+        // ====================== 拖拽交互 + 音效 ======================
+        let isDrag=false, curLayer=null, startAng=0, startRot=0;
+
+        function getAng(x,y){ return Math.atan2(y-CENTER,x-CENTER); }
+        function getDis(x,y){ return Math.hypot(x-CENTER,y-CENTER); }
+
+        function getHitLayer(x,y){
+            const d=getDis(x,y);
+            for(let i=layers.length-1;i>=0;i--){
+                const l=layers[i];
+                if(l.type==='circle'?d<=l.outerRadius : d>=l.innerRadius&&d<=l.outerRadius) return l;
+            }
+            return null;
+        }
+
+        function getPos(e){
+            const r=canvas.getBoundingClientRect();
+            const sx=canvas.width/r.width, sy=canvas.height/r.height;
+            const x=e.touches?e.touches[0].clientX:e.clientX;
+            const y=e.touches?e.touches[0].clientY:e.clientY;
+            return {x:(x-r.left)*sx, y:(y-r.top)*sy};
+        }
+
+        function down(e){
+            e.preventDefault();
+            if (!audioContext) initAudio();
+            const p=getPos(e);
+            curLayer=getHitLayer(p.x,p.y);
+            if(curLayer){
+                isDrag=true;
+                startAng=getAng(p.x,p.y);
+                startRot=curLayer.rotation;
+                lastPlayAngle=startRot;
+            }
+        }
+
+        function move(e){
+            if(!isDrag||!curLayer) return;
+            e.preventDefault();
+            const p=getPos(e);
+            const nowAng=getAng(p.x,p.y);
+            curLayer.rotation=startRot+(nowAng-startAng);
+            draw();
+
+            const diff=Math.abs(curLayer.rotation-lastPlayAngle);
+            if(diff >= SOUND_STEP * Math.PI/180){
+                playTickSound();
+                lastPlayAngle=curLayer.rotation;
+            }
+        }
+
+        function up(){ isDrag=false; curLayer=null; }
+
+        canvas.addEventListener('mousedown',down);
+        canvas.addEventListener('mousemove',move);
+        canvas.addEventListener('mouseup',up);
+        canvas.addEventListener('mouseleave',up);
+        canvas.addEventListener('touchstart',down,{passive:false});
+        canvas.addEventListener('touchmove',move,{passive:false});
+        canvas.addEventListener('touchend',up);
+
+        // ====================== 启动 ======================
+        async function init(){
+            await loadAllImages();
+            loadingEl.style.display='none';
+            canvas.style.display='block';
+            canvas.width=CONTAINER_SIZE; canvas.height=CONTAINER_SIZE;
+            generateLayers(); draw();
+        }
+        window.addEventListener('load', init);
+    </script>
+</body>
+</html>
